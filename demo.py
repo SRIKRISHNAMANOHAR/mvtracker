@@ -1,6 +1,7 @@
 import argparse
 import os
 import warnings
+from pathlib import Path
 
 import numpy as np
 import rerun as rr  # pip install rerun-sdk==0.21.0
@@ -8,6 +9,33 @@ import torch
 from huggingface_hub import hf_hub_download
 
 from mvtracker.utils.visualizer_rerun import log_pointclouds_to_rerun, log_tracks_to_rerun
+
+
+def _reverse_loaded_sequence(rgbs, depths, intrs, extrs, query_points):
+    num_frames = rgbs.shape[1]
+    for name, tensor in (
+        ("depths", depths),
+        ("intrs", intrs),
+        ("extrs", extrs),
+    ):
+        if tensor.shape[1] != num_frames:
+            raise ValueError(f"{name} must have the same frame count as rgbs.")
+
+    query_frames = query_points[:, 0]
+    if torch.any(query_frames < 0) or torch.any(query_frames >= num_frames):
+        raise ValueError("query_points contains a frame index outside the loaded sequence.")
+    if torch.any(query_frames != query_frames.round()):
+        raise ValueError("query_points frame indices must be integers.")
+
+    reversed_query_points = query_points.clone()
+    reversed_query_points[:, 0] = num_frames - 1 - query_frames
+    return (
+        rgbs.flip(dims=(1,)),
+        depths.flip(dims=(1,)),
+        intrs.flip(dims=(1,)),
+        extrs.flip(dims=(1,)),
+        reversed_query_points,
+    )
 
 
 def main():
@@ -52,7 +80,8 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Load MVTracker predictor
-    mvtracker = torch.hub.load("ethz-vlg/mvtracker", "mvtracker", pretrained=True, device=device)
+    repo_dir = str(Path(__file__).resolve().parent)
+    mvtracker = torch.hub.load(repo_dir, "mvtracker", source="local", pretrained=True, device=device)
 
     # Download demo sample from Hugging Face Hub
     sample_path = hf_hub_download(
@@ -68,6 +97,11 @@ def main():
     intrs = torch.from_numpy(sample["intrs"]).float()
     extrs = torch.from_numpy(sample["extrs"]).float()
     query_points = torch.from_numpy(sample["query_points"]).float()
+
+    rgbs, depths, intrs, extrs, query_points = _reverse_loaded_sequence(
+        rgbs, depths, intrs, extrs, query_points
+    )
+    print(f"Input frame order: reverse (original frames {rgbs.shape[1] - 1} to 0).")
 
     # Optionally, sample random queries in a cylinder of radius 12, height [-1, +10] and replace the demo queries
     if args.random_query_points:
